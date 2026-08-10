@@ -17,6 +17,7 @@ import logging
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import threading
@@ -281,8 +282,21 @@ _LEGACY_HOME_TARGET_ENV_VARS = {
     "QQBOT_HOME_CHANNEL": "QQ_HOME_CHANNEL",
 }
 
-from cron.jobs import get_due_jobs, mark_job_run, save_job_output, advance_next_run, claim_dispatch, heartbeat_run_claim
-from cron.executions import create_execution, finish_execution, mark_execution_running
+from cron.jobs import (
+    _oneshot_run_claim_ttl_seconds,
+    advance_next_run,
+    claim_dispatch,
+    get_due_jobs,
+    heartbeat_run_claim,
+    mark_job_run,
+    release_run_claim,
+    save_job_output,
+)
+from cron.executions import (
+    create_execution,
+    finish_execution,
+    mark_execution_running,
+)
 
 # Sentinel: when a cron agent has nothing new to report, it can start its
 # response with this marker to suppress delivery.  Output is still saved
@@ -325,6 +339,7 @@ def _is_cron_silence_response(text: str) -> bool:
 _parallel_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
 _parallel_pool_max_workers: Optional[int] = None
 _running_job_ids: set = set()
+_running_run_claim_owners: dict[str, str] = {}
 _running_lock = threading.Lock()
 
 # Job IDs the gateway shutdown path force-killed the tool subprocess of
@@ -353,7 +368,10 @@ def get_running_job_ids() -> "frozenset[str]":
     blind to them (#60432).
     """
     with _running_lock:
-        return frozenset(_running_job_ids)
+        return frozenset(
+            str(running_key).rsplit("\0", 1)[-1]
+            for running_key in _running_job_ids
+        )
 
 
 def mark_running_jobs_interrupted(reason: str) -> list:
@@ -381,13 +399,56 @@ def mark_running_jobs_interrupted(reason: str) -> list:
     Returns the list of job IDs marked, for the caller to log.
     """
     with _running_lock:
-        job_ids = list(_running_job_ids)
-        _interrupted_job_ids.update(job_ids)
+        attempts = []
+        for running_key in _running_job_ids:
+            key_text = str(running_key)
+            if "\0" in key_text:
+                profile_home, job_id = key_text.rsplit("\0", 1)
+            else:
+                profile_home, job_id = None, key_text
+            attempts.append(
+                (
+                    key_text,
+                    profile_home,
+                    job_id,
+                    _running_run_claim_owners.get(key_text),
+                )
+            )
+        _interrupted_job_ids.update(
+            interrupt_key
+            for interrupt_key, _home, _job_id, _owner in attempts
+        )
     marked = []
-    for job_id in job_ids:
+    for _interrupt_key, profile_home, job_id, claim_owner in attempts:
         try:
-            mark_job_run(job_id, False, reason)
-            marked.append(job_id)
+            mark_kwargs = (
+                {"expected_run_claim_owner": claim_owner}
+                if claim_owner
+                else {}
+            )
+            if profile_home is None:
+                marked_result = mark_job_run(
+                    job_id, False, reason, **mark_kwargs
+                )
+            else:
+                from cron.jobs import use_cron_store
+                from hermes_constants import (
+                    reset_hermes_home_override,
+                    set_hermes_home_override,
+                )
+
+                home_token = set_hermes_home_override(profile_home)
+                try:
+                    with use_cron_store(Path(profile_home)):
+                        marked_result = mark_job_run(
+                            job_id, False, reason, **mark_kwargs
+                        )
+                finally:
+                    reset_hermes_home_override(home_token)
+            # Legacy/mocked mark_job_run returned None on success. Only an
+            # explicit False means the attempt token lost its CAS.
+            if marked_result is not False:
+                marked.append(job_id)
         except Exception as e:
             logger.warning("Failed to mark job %s interrupted: %s", job_id, e)
     return marked
@@ -405,7 +466,11 @@ def _is_interrupted(job_id: str) -> bool:
     flag: the later, authoritative check (right before ``last_status`` is
     written) still needs to see it."""
     with _running_lock:
-        return job_id in _interrupted_job_ids
+        scoped_key = f"{_get_hermes_home().resolve()}\0{job_id}"
+        return (
+            scoped_key in _interrupted_job_ids
+            or job_id in _interrupted_job_ids
+        )
 
 
 def _consume_interrupted_flag(job_id: str) -> bool:
@@ -417,6 +482,10 @@ def _consume_interrupted_flag(job_id: str) -> bool:
     the flag from leaking across a later, unrelated run of the same job ID
     (recurring jobs reuse their ID every fire)."""
     with _running_lock:
+        scoped_key = f"{_get_hermes_home().resolve()}\0{job_id}"
+        if scoped_key in _interrupted_job_ids:
+            _interrupted_job_ids.discard(scoped_key)
+            return True
         if job_id in _interrupted_job_ids:
             _interrupted_job_ids.discard(job_id)
             return True
@@ -2097,6 +2166,96 @@ _DEFAULT_SCRIPT_TIMEOUT = 3600  # seconds (1 hour)
 # Backward-compatible module override used by tests and emergency monkeypatches.
 _SCRIPT_TIMEOUT = _DEFAULT_SCRIPT_TIMEOUT
 _RUN_CLAIM_HEARTBEAT_SECONDS = 60.0
+_RUN_CLAIM_SELF_FENCE_FRACTION = 0.75
+
+
+def _run_claim_self_fence_seconds() -> float:
+    """Stop an unverifiable worker before a peer may reclaim its token."""
+    return max(
+        0.001,
+        _oneshot_run_claim_ttl_seconds() * _RUN_CLAIM_SELF_FENCE_FRACTION,
+    )
+
+
+def _run_claim_owner(job: dict) -> str:
+    claim = job.get("run_claim")
+    return str(claim.get("by") or "") if isinstance(claim, dict) else ""
+
+
+def _start_run_claim_heartbeat(
+    job: dict,
+    *,
+    thread_name: str,
+) -> tuple[threading.Event, threading.Event, threading.Thread] | None:
+    """Start a profile-scoped heartbeat for one immutable attempt token.
+
+    The builtin scheduler starts this before executor submission, so the claim
+    remains live while a job waits in a persistent pool as well as while its
+    worker runs. Direct/external paths also retain their inner script/agent
+    heartbeats because they do not pass through that pool.
+    """
+    owner = _run_claim_owner(job)
+    if not owner:
+        return None
+
+    job_id = str(job.get("id") or "")
+    if not heartbeat_run_claim(job_id, expected_owner=owner):
+        raise RuntimeError("run claim is no longer owned by this attempt")
+
+    stop = threading.Event()
+    ownership_lost = threading.Event()
+    heartbeat_context = contextvars.copy_context()
+
+    def _heartbeat_loop() -> None:
+        last_success = time.monotonic()
+        while not stop.wait(_RUN_CLAIM_HEARTBEAT_SECONDS):
+            try:
+                if not heartbeat_run_claim(job_id, expected_owner=owner):
+                    ownership_lost.set()
+                    return
+                last_success = time.monotonic()
+            except Exception:
+                logger.debug(
+                    "Job '%s': transient run_claim heartbeat failure; retrying",
+                    job_id,
+                    exc_info=True,
+                )
+                # Store availability errors do not prove that a successor owns
+                # the attempt. Keep retrying: while the store is unavailable a
+                # peer cannot safely claim either, and a definite later CAS
+                # mismatch will set ownership_lost.
+                if (
+                    time.monotonic() - last_success
+                    >= _run_claim_self_fence_seconds()
+                ):
+                    logger.error(
+                        "Job '%s': run claim could not be renewed before "
+                        "the self-fence deadline; cancelling stale attempt",
+                        job_id,
+                    )
+                    ownership_lost.set()
+                    return
+                continue
+
+    heartbeat_thread = threading.Thread(
+        target=heartbeat_context.run,
+        args=(_heartbeat_loop,),
+        name=thread_name,
+        daemon=True,
+    )
+    heartbeat_thread.start()
+    return stop, ownership_lost, heartbeat_thread
+
+
+def _stop_run_claim_heartbeat(
+    heartbeat: tuple[threading.Event, threading.Event, threading.Thread] | None,
+) -> None:
+    if heartbeat is None:
+        return
+    stop, _ownership_lost, thread = heartbeat
+    stop.set()
+    if thread is not threading.current_thread():
+        thread.join(timeout=1.0)
 
 
 def _get_script_timeout() -> int:
@@ -2190,9 +2349,80 @@ def _windows_cron_python_invocation(python_exe: str) -> tuple[str, dict[str, str
     return str(interpreter), env_overlay
 
 
+class _CronScriptClaimLost(RuntimeError):
+    """Raised after terminating a script whose immutable attempt was replaced."""
+
+
+def _terminate_cron_script_process(proc: subprocess.Popen) -> None:
+    """Best-effort terminate the script's isolated process tree."""
+    if sys.platform == "win32":
+        try:
+            from gateway.status import terminate_pid
+
+            terminate_pid(proc.pid, force=True)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        try:
+            proc.wait(timeout=2.0)
+        except (subprocess.TimeoutExpired, OSError):
+            pass
+        return
+
+    # Cancellable scripts are spawned in a fresh POSIX session, whose process
+    # group ID is the leader PID. Signal the group so a shell script cannot
+    # leave grandchildren running after its scheduler attempt loses ownership.
+    pgid = proc.pid
+    killpg = getattr(os, "killpg", None)
+    if killpg is None:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return
+    sigterm = getattr(signal, "SIGTERM", 15)
+    sigkill = getattr(signal, "SIGKILL", sigterm)
+    try:
+        killpg(pgid, sigterm)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+
+    deadline = time.monotonic() + 0.5
+    while time.monotonic() < deadline:
+        try:
+            killpg(pgid, 0)
+        except ProcessLookupError:
+            break
+        except (PermissionError, OSError):
+            break
+        try:
+            proc.poll()
+        except Exception:
+            pass
+        time.sleep(0.02)
+    else:
+        try:
+            killpg(pgid, sigkill)
+        except (ProcessLookupError, PermissionError, OSError):
+            try:
+                proc.kill()
+            except Exception:
+                pass
+    try:
+        proc.wait(timeout=1.0)
+    except (subprocess.TimeoutExpired, OSError):
+        pass
+
+
 def _run_job_script(
     script_path: str,
     workdir: Optional[str] = None,
+    cancel_event: Optional[threading.Event] = None,
 ) -> tuple[bool, str]:
     """Execute a cron job's data-collection script and capture its output.
 
@@ -2225,6 +2455,9 @@ def _run_job_script(
             mutated, avoiding the global-side-effect bug where a cron
             job's ``os.chdir()`` leaks into concurrent gateway sessions
             (#69396).
+        cancel_event: When set, terminate the isolated script process group
+            before returning. Claimed cron attempts use this to fence stale
+            scripts after a successor replaces their immutable run token.
 
     Returns:
         (success, output) — on failure *output* contains the error message so the
@@ -2300,15 +2533,64 @@ def _run_job_script(
         # NEVER mutate the Python process cwd — that would leak into
         # concurrent gateway sessions (#69396).
         _script_cwd = workdir or str(path.parent)
-        result = subprocess.run(
-            argv,
-            capture_output=True,
-            text=True,
-            timeout=script_timeout,
-            cwd=_script_cwd,
-            env=env,
-            **popen_kwargs,
-        )
+        if cancel_event is None:
+            # Preserve the historical direct helper behavior and its platform
+            # decoding contract. Claimed runs always take the cancellable path
+            # below via _run_job_script_with_claim_heartbeat.
+            result = subprocess.run(
+                argv,
+                capture_output=True,
+                text=True,
+                timeout=script_timeout,
+                cwd=_script_cwd,
+                env=env,
+                **popen_kwargs,
+            )
+        else:
+            if cancel_event.is_set():
+                raise _CronScriptClaimLost(
+                    "Run claim ownership was lost before script execution."
+                )
+            cancellable_kwargs = dict(popen_kwargs)
+            if sys.platform == "win32":
+                cancellable_kwargs["creationflags"] = (
+                    int(cancellable_kwargs.get("creationflags", 0))
+                    | int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+                )
+            else:
+                cancellable_kwargs["start_new_session"] = True
+            proc = subprocess.Popen(
+                argv,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                stdin=subprocess.DEVNULL,
+                text=True,
+                cwd=_script_cwd,
+                env=env,
+                **cancellable_kwargs,
+            )
+            deadline = time.monotonic() + script_timeout
+            while True:
+                if cancel_event.is_set():
+                    _terminate_cron_script_process(proc)
+                    raise _CronScriptClaimLost(
+                        "Run claim ownership was lost during script execution."
+                    )
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    _terminate_cron_script_process(proc)
+                    raise subprocess.TimeoutExpired(argv, script_timeout)
+                try:
+                    stdout, stderr = proc.communicate(timeout=min(0.1, remaining))
+                    result = subprocess.CompletedProcess(
+                        argv,
+                        proc.returncode,
+                        stdout=stdout,
+                        stderr=stderr,
+                    )
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
         stdout = (result.stdout or "").strip()
         stderr = (result.stderr or "").strip()
 
@@ -2334,49 +2616,72 @@ def _run_job_script(
 
     except subprocess.TimeoutExpired:
         return False, f"Script timed out after {script_timeout}s: {path}"
+    except _CronScriptClaimLost as exc:
+        return False, str(exc)
     except Exception as exc:
         return False, f"Script execution failed: {exc}"
 
 
 def _run_job_script_with_claim_heartbeat(
-    job: dict, script_path: str, workdir: Optional[str] = None,
+    job: dict,
+    script_path: str,
+    workdir: Optional[str] = None,
+    claim_ownership_lost: Optional[threading.Event] = None,
 ) -> tuple[bool, str]:
-    """Run a cron script while keeping its owned one-shot claim fresh.
+    """Run a cron script while keeping its durable run claim fresh.
 
     Script execution is synchronous and may legitimately outlive the stale
     claim TTL.  Without a concurrent heartbeat, another scheduler process can
-    mistake the live run for a dead owner and dispatch the same one-shot again.
-    Recurring jobs and unclaimed/manual runs have no durable one-shot claim and
-    therefore use the ordinary script path without starting a thread.
+    mistake the live run for a dead owner and dispatch the same job again.
+    Unclaimed/manual runs use the ordinary script path without a heartbeat.
 
     The claim owner is captured from the dispatched job and never re-read from
     storage.  ``heartbeat_run_claim`` compares that stable owner before every
     refresh, so a stale runner cannot extend a replacement owner's claim.
     """
-    schedule = job.get("schedule")
     claim = job.get("run_claim")
     owner = str(claim.get("by") or "") if isinstance(claim, dict) else ""
-    if not (
-        isinstance(schedule, dict)
-        and schedule.get("kind") == "once"
-        and owner
-    ):
+    if not owner:
         return _run_job_script(script_path, workdir=workdir)
 
     job_id = str(job.get("id") or "")
     stop = threading.Event()
+    has_outer_heartbeat = claim_ownership_lost is not None
+    ownership_lost = claim_ownership_lost or threading.Event()
     heartbeat_context = contextvars.copy_context()
 
+    try:
+        if not heartbeat_run_claim(job_id, expected_owner=owner):
+            ownership_lost.set()
+            return False, "Run claim ownership was lost before script execution."
+    except Exception:
+        return False, "Run claim ownership could not be verified before script execution."
+
     def _heartbeat_loop() -> None:
+        last_success = time.monotonic()
         while not stop.wait(_RUN_CLAIM_HEARTBEAT_SECONDS):
             try:
-                heartbeat_run_claim(job_id, expected_owner=owner)
+                if not heartbeat_run_claim(job_id, expected_owner=owner):
+                    ownership_lost.set()
+                    return
+                last_success = time.monotonic()
             except Exception:
                 logger.debug(
-                    "Job '%s': script run_claim heartbeat failed",
+                    "Job '%s': transient script run_claim heartbeat failure; retrying",
                     job_id,
                     exc_info=True,
                 )
+                if (
+                    time.monotonic() - last_success
+                    >= _run_claim_self_fence_seconds()
+                ):
+                    logger.error(
+                        "Job '%s': script claim could not be renewed before "
+                        "the self-fence deadline; terminating script",
+                        job_id,
+                    )
+                    ownership_lost.set()
+                    return
 
     heartbeat_thread = threading.Thread(
         target=heartbeat_context.run,
@@ -2392,10 +2697,30 @@ def _run_job_script_with_claim_heartbeat(
             job_id,
             exc_info=True,
         )
-        return _run_job_script(script_path, workdir=workdir)
+        if not has_outer_heartbeat:
+            return False, (
+                "Run claim heartbeat could not start; refusing to execute "
+                "an unfenced script."
+            )
+        # run_one_job's lifecycle heartbeat still owns this shared loss Event.
+        # Keep the process cancellable by that outer fence.
+        return _run_job_script(
+            script_path,
+            workdir=workdir,
+            cancel_event=ownership_lost,
+        )
 
     try:
-        return _run_job_script(script_path, workdir=workdir)
+        if ownership_lost.is_set():
+            return False, "Run claim ownership was lost before script execution."
+        result = _run_job_script(
+            script_path,
+            workdir=workdir,
+            cancel_event=ownership_lost,
+        )
+        if ownership_lost.is_set():
+            return False, "Run claim ownership was lost during script execution."
+        return result
     finally:
         stop.set()
         # Event.wait() wakes immediately.  Keep completion bounded if the
@@ -2751,7 +3076,10 @@ def _guard_job_credential_exfil(job: dict) -> None:
 
 
 def run_job(
-    job: dict, *, defer_agent_teardown: Optional[list] = None
+    job: dict,
+    *,
+    defer_agent_teardown: Optional[list] = None,
+    claim_ownership_lost: Optional[threading.Event] = None,
 ) -> tuple[bool, str, str, Optional[str]]:
     """
     Execute a single cron job.
@@ -2771,6 +3099,11 @@ def run_job(
     """
     job_id = job["id"]
     job_name = str(job.get("name") or job.get("prompt") or job_id or "cron job")
+    claim_ownership_lost = claim_ownership_lost or threading.Event()
+
+    if claim_ownership_lost.is_set():
+        error = "Run claim ownership was lost before job execution."
+        return False, "", "", error
 
     # ---------------------------------------------------------------
     # no_agent short-circuit — the script IS the job, no LLM involvement.
@@ -2811,7 +3144,10 @@ def run_job(
 
         try:
             ok, output = _run_job_script_with_claim_heartbeat(
-                job, script_path, workdir=_job_workdir,
+                job,
+                script_path,
+                workdir=_job_workdir,
+                claim_ownership_lost=claim_ownership_lost,
             )
         except Exception as exc:
             logger.exception(
@@ -2958,8 +3294,14 @@ def run_job(
     prerun_script = None
     script_path = job.get("script")
     if script_path:
-        prerun_script = _run_job_script_with_claim_heartbeat(job, script_path)
+        prerun_script = _run_job_script_with_claim_heartbeat(
+            job,
+            script_path,
+            claim_ownership_lost=claim_ownership_lost,
+        )
         _ran_ok, _script_output = prerun_script
+        if claim_ownership_lost.is_set():
+            return False, "", "", "Run claim ownership was lost during pre-run script."
         if _ran_ok and not _parse_wake_gate(_script_output):
             logger.info(
                 "Job '%s' (ID: %s): wakeAgent=false, skipping agent run",
@@ -3529,37 +3871,60 @@ def run_job(
             _cron_timeout = 600.0
         _cron_inactivity_limit = _cron_timeout if _cron_timeout > 0 else None
         _POLL_INTERVAL = 5.0
-        # Keep the one-shot run_claim fresh while the run is alive (#62002):
+        # Keep the durable run_claim fresh while the run is alive (#62002):
         # the claim TTL is a dead-owner detector, but without a heartbeat a
         # run that legitimately outlives it (stream stall, laptop asleep
         # mid-run) is indistinguishable from a dead tick — another process
         # re-dispatches it and get_due_jobs stale-removes the job record out
         # from under the live run. Refreshing the claim from this monitor
         # keeps "expired claim" meaning "owner died".
-        _job_schedule = job.get("schedule")
-        _is_oneshot = (
-            isinstance(_job_schedule, dict) and _job_schedule.get("kind") == "once"
-        )
         _run_claim = job.get("run_claim")
         _run_claim_owner = (
             str(_run_claim.get("by") or "") if isinstance(_run_claim, dict) else ""
         )
         _last_claim_heartbeat = time.monotonic()
+        _last_claim_success = _last_claim_heartbeat
 
         def _heartbeat_run_claim_if_due():
-            nonlocal _last_claim_heartbeat
-            if not _is_oneshot or not _run_claim_owner:
+            nonlocal _last_claim_heartbeat, _last_claim_success
+            if not _run_claim_owner:
                 return
             _mono = time.monotonic()
             if _mono - _last_claim_heartbeat < _RUN_CLAIM_HEARTBEAT_SECONDS:
                 return
             _last_claim_heartbeat = _mono
             try:
-                heartbeat_run_claim(job_id, expected_owner=_run_claim_owner)
+                if not heartbeat_run_claim(
+                    job_id, expected_owner=_run_claim_owner
+                ):
+                    claim_ownership_lost.set()
+                else:
+                    _last_claim_success = time.monotonic()
             except Exception:
                 logger.debug(
-                    "Job '%s': run_claim heartbeat failed", job_name, exc_info=True
+                    "Job '%s': transient run_claim heartbeat failure; retrying",
+                    job_name,
+                    exc_info=True,
                 )
+                if (
+                    time.monotonic() - _last_claim_success
+                    >= _run_claim_self_fence_seconds()
+                ):
+                    claim_ownership_lost.set()
+
+        def _interrupt_if_claim_lost() -> bool:
+            if not claim_ownership_lost.is_set():
+                return False
+            if hasattr(agent, "interrupt"):
+                try:
+                    agent.interrupt("Cron run claim ownership was lost")
+                except Exception:
+                    logger.debug(
+                        "Job '%s': failed to interrupt stale attempt",
+                        job_name,
+                        exc_info=True,
+                    )
+            return True
 
         _cron_pool = concurrent.futures.ThreadPoolExecutor(max_workers=1)
         # Preserve scheduler-scoped ContextVar state (for example skill-declared
@@ -3568,17 +3933,24 @@ def run_job(
         _cron_context = contextvars.copy_context()
         _cron_future = _cron_pool.submit(_cron_context.run, agent.run_conversation, prompt)
         _inactivity_timeout = False
+        _claim_lost_during_run = False
         try:
             if _cron_inactivity_limit is None:
-                # Unlimited — no inactivity watchdog, but a one-shot still
-                # needs its run_claim heartbeat, so poll instead of blocking.
-                if _is_oneshot:
+                # Unlimited — no inactivity watchdog, but a claimed run still
+                # needs its heartbeat, so poll instead of blocking.
+                if _run_claim_owner:
                     result = None
                     while True:
+                        if _interrupt_if_claim_lost():
+                            _claim_lost_during_run = True
+                            break
                         done, _ = concurrent.futures.wait(
                             {_cron_future}, timeout=_POLL_INTERVAL,
                         )
                         if done:
+                            if _interrupt_if_claim_lost():
+                                _claim_lost_during_run = True
+                                break
                             result = _cron_future.result()
                             break
                         _heartbeat_run_claim_if_due()
@@ -3587,13 +3959,22 @@ def run_job(
             else:
                 result = None
                 while True:
+                    if _interrupt_if_claim_lost():
+                        _claim_lost_during_run = True
+                        break
                     done, _ = concurrent.futures.wait(
                         {_cron_future}, timeout=_POLL_INTERVAL,
                     )
                     if done:
+                        if _interrupt_if_claim_lost():
+                            _claim_lost_during_run = True
+                            break
                         result = _cron_future.result()
                         break
                     _heartbeat_run_claim_if_due()
+                    if _interrupt_if_claim_lost():
+                        _claim_lost_during_run = True
+                        break
                     # Agent still running — check inactivity.
                     _idle_secs = 0.0
                     if hasattr(agent, "get_activity_summary"):
@@ -3610,6 +3991,12 @@ def run_job(
             raise
         finally:
             _cron_pool.shutdown(wait=False, cancel_futures=True)
+
+        if _claim_lost_during_run:
+            raise RuntimeError(
+                "Run claim ownership was lost during agent execution; "
+                "stale attempt was interrupted."
+            )
 
         if _inactivity_timeout:
             # Build diagnostic summary from the agent's activity tracker.
@@ -3876,6 +4263,64 @@ def _teardown_cron_agent(agent, job_id: str) -> None:
 
 
 def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -> bool:
+    """Fence one claimed attempt before executing any job side effect."""
+    heartbeat = None
+    expected_owner = _run_claim_owner(job)
+    if expected_owner:
+        try:
+            heartbeat = _start_run_claim_heartbeat(
+                job,
+                thread_name="cron-attempt-claim-heartbeat",
+            )
+        except Exception as exc:
+            try:
+                release_run_claim(
+                    job["id"], expected_owner=expected_owner
+                )
+            except Exception:
+                logger.debug(
+                    "Job '%s': could not release lost pre-run claim",
+                    job.get("id"),
+                    exc_info=True,
+                )
+            execution_id = job.get("execution_id")
+            if not execution_id:
+                execution_id = create_execution(
+                    job["id"], source="direct"
+                )["id"]
+            finish_execution(
+                execution_id,
+                success=False,
+                error=f"Run claim ownership lost before execution: {exc}",
+            )
+            logger.warning(
+                "Job '%s' not executed because attempt %r no longer owns "
+                "its run claim",
+                job.get("name", job.get("id")),
+                expected_owner,
+            )
+            return False
+    try:
+        claim_ownership_lost = heartbeat[1] if heartbeat is not None else None
+        return _run_one_job_body(
+            job,
+            adapters=adapters,
+            loop=loop,
+            verbose=verbose,
+            claim_ownership_lost=claim_ownership_lost,
+        )
+    finally:
+        _stop_run_claim_heartbeat(heartbeat)
+
+
+def _run_one_job_body(
+    job: dict,
+    *,
+    adapters=None,
+    loop=None,
+    verbose: bool = False,
+    claim_ownership_lost: Optional[threading.Event] = None,
+) -> bool:
     """Run ONE due job end-to-end: execute → save output → deliver → mark.
 
     This is the shared firing body extracted from ``tick``'s per-job closure so
@@ -3890,9 +4335,17 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
     Returns True if the job was processed (even if the job itself failed —
     failure is recorded via ``mark_job_run``), False only if processing raised.
     """
+    expected_run_claim_owner = _run_claim_owner(job) or None
     execution_id = job.get("execution_id")
     if not execution_id:
         execution_id = create_execution(job["id"], source="direct")["id"]
+    if claim_ownership_lost is not None and claim_ownership_lost.is_set():
+        finish_execution(
+            execution_id,
+            success=False,
+            error="Run claim ownership was lost before execution.",
+        )
+        return False
     try:
         # Pre-run dispatch claim (issue #38758): atomically commit a finite
         # one-shot's dispatch BEFORE its side effect runs, so a tick that dies
@@ -3943,7 +4396,9 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
         _deferred_agents: list = []
         try:
             success, output, final_response, error = run_job(
-                job, defer_agent_teardown=_deferred_agents
+                job,
+                defer_agent_teardown=_deferred_agents,
+                claim_ownership_lost=claim_ownership_lost,
             )
         except BaseException:
             # run_job's finally still hands back the agent when it raises; tear
@@ -3983,10 +4438,46 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
                     "(tool subprocess was killed mid-flight)."
                 )
 
+            attempt_ownership_lost = bool(
+                claim_ownership_lost is not None
+                and claim_ownership_lost.is_set()
+            )
+            if expected_run_claim_owner and not attempt_ownership_lost:
+                try:
+                    attempt_ownership_lost = not heartbeat_run_claim(
+                        job["id"],
+                        expected_owner=expected_run_claim_owner,
+                    )
+                except Exception:
+                    # Delivery is an external side effect. If ownership cannot
+                    # be verified at that boundary, fail closed; the later
+                    # terminal CAS still protects durable job state.
+                    attempt_ownership_lost = True
+                    logger.warning(
+                        "Job '%s': could not verify run claim before delivery; "
+                        "suppressing output",
+                        job["id"],
+                        exc_info=True,
+                    )
+            if attempt_ownership_lost:
+                success = False
+                error = (
+                    "Run claim ownership was lost before delivery; stale "
+                    "attempt output was suppressed."
+                )
+
             # Deliver the final response to the origin/target chat.
             # If the agent responded with [SILENT], skip delivery (but
             # output is already saved above).  Failed jobs always deliver.
-            deliver_content = final_response if success else _summarize_cron_failure_for_delivery(job, error)
+            deliver_content = (
+                ""
+                if attempt_ownership_lost
+                else (
+                    final_response
+                    if success
+                    else _summarize_cron_failure_for_delivery(job, error)
+                )
+            )
             # Treat whitespace-only final responses the same as empty
             # responses: do not deliver a blank message, and let the
             # empty-response guard below mark the run as a soft failure.
@@ -4027,7 +4518,18 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
             error = "Agent completed but produced empty response (model error, timeout, or misconfiguration)"
 
         if not _consume_interrupted_flag(job["id"]):
-            mark_job_run(job["id"], success, error, delivery_error=delivery_error)
+            mark_kwargs = (
+                {"expected_run_claim_owner": expected_run_claim_owner}
+                if expected_run_claim_owner
+                else {}
+            )
+            mark_job_run(
+                job["id"],
+                success,
+                error,
+                delivery_error=delivery_error,
+                **mark_kwargs,
+            )
         normalized_deliver = _normalize_deliver_value(job.get("deliver", "local"))
         if delivery_error:
             delivery_outcome = "failed"
@@ -4059,7 +4561,12 @@ def run_one_job(job: dict, *, adapters=None, loop=None, verbose: bool = False) -
         logger.error("Error processing job %s: %s", job['id'], _err_text)
         try:
             if not _consume_interrupted_flag(job["id"]):
-                mark_job_run(job["id"], False, _err_text)
+                mark_kwargs = (
+                    {"expected_run_claim_owner": expected_run_claim_owner}
+                    if expected_run_claim_owner
+                    else {}
+                )
+                mark_job_run(job["id"], False, _err_text, **mark_kwargs)
         except Exception as record_err:
             # Never let bookkeeping mask the original interruption.
             logger.error(
@@ -4137,12 +4644,17 @@ def tick(
             lock_fd.close()
         return 0
 
+    pending_run_claims: dict[str, str] = {}
     try:
         if can_dispatch is not None and not can_dispatch():
             logger.debug("Cron dispatch paused while gateway drains existing work")
             return 0
 
-        due_jobs = get_due_jobs()
+        due_jobs = get_due_jobs(claim_recurring=True)
+        for claimed_job in due_jobs:
+            claimed_owner = _run_claim_owner(claimed_job)
+            if claimed_owner:
+                pending_run_claims[claimed_owner] = claimed_job["id"]
 
         if verbose and not due_jobs:
             logger.info("%s - No jobs due", _hermes_now().strftime('%H:%M:%S'))
@@ -4213,6 +4725,25 @@ def tick(
             membership is released in the worker's finally block.
             """
             job_id = job["id"]
+            running_key = f"{_get_hermes_home().resolve()}\0{job_id}"
+            claim_owner = _run_claim_owner(job)
+
+            def _release_unsubmitted_claim() -> None:
+                if not claim_owner:
+                    return
+                try:
+                    release_run_claim(job_id, expected_owner=claim_owner)
+                except Exception:
+                    logger.warning(
+                        "Job '%s': could not release unsubmitted run claim",
+                        job.get("name", job_id),
+                        exc_info=True,
+                    )
+                else:
+                    # Keep the pending entry on transient failure so tick's
+                    # outer finally gets one more exact-owner release attempt.
+                    pending_run_claims.pop(claim_owner, None)
+
             # A tick can race gateway teardown: once the interpreter is
             # finalizing, ``pool.submit`` raises "cannot schedule new futures
             # after interpreter shutdown" and crashes the tick. Skip cleanly —
@@ -4223,35 +4754,110 @@ def tick(
                     "Job '%s' not dispatched — interpreter is shutting down",
                     job.get("name", job_id),
                 )
+                _release_unsubmitted_claim()
                 return None
             with _running_lock:
-                if job_id in _running_job_ids:
-                    logger.info("Job '%s' already running — skipping", job.get("name", job_id))
-                    return None
-                _running_job_ids.add(job_id)
+                already_running = (
+                    running_key in _running_job_ids
+                    or job_id in _running_job_ids  # legacy/test injection
+                )
+                if not already_running:
+                    _running_job_ids.add(running_key)
+                    if claim_owner:
+                        _running_run_claim_owners[running_key] = claim_owner
+            if already_running:
+                logger.info(
+                    "Job '%s' already running — skipping",
+                    job.get("name", job_id),
+                )
+                _release_unsubmitted_claim()
+                return None
             # Record the attempt before executor dispatch. Recovery classifies
             # abandoned records as unknown; it never automatically retries them.
-            execution = create_execution(job_id, source="builtin")
+            try:
+                execution = create_execution(job_id, source="builtin")
+            except Exception:
+                with _running_lock:
+                    _running_job_ids.discard(running_key)
+                    _running_run_claim_owners.pop(running_key, None)
+                _release_unsubmitted_claim()
+                raise
             dispatched_job = dict(job, execution_id=execution["id"])
             _ctx = contextvars.copy_context()
+            try:
+                queue_heartbeat = _start_run_claim_heartbeat(
+                    dispatched_job,
+                    thread_name="cron-queued-claim-heartbeat",
+                )
+            except Exception as heartbeat_err:
+                with _running_lock:
+                    _running_job_ids.discard(running_key)
+                    _running_run_claim_owners.pop(running_key, None)
+                finish_execution(
+                    execution["id"],
+                    success=False,
+                    error=f"Run-claim heartbeat startup failed: {heartbeat_err}",
+                )
+                logger.error(
+                    "Job '%s' not dispatched because its durable claim "
+                    "heartbeat could not start: %s",
+                    job.get("name", job_id),
+                    heartbeat_err,
+                )
+                _release_unsubmitted_claim()
+                return None
 
-            def _run_and_release(j=dispatched_job, ctx=_ctx):
+            def _run_and_release(
+                j=dispatched_job,
+                ctx=_ctx,
+                heartbeat=queue_heartbeat,
+                key=running_key,
+            ):
                 try:
-                    return ctx.run(_process_job, j)
+                    def _run_if_owned() -> bool:
+                        if heartbeat is not None:
+                            _stop, ownership_lost, _thread = heartbeat
+                            owner = _run_claim_owner(j)
+                            if ownership_lost.is_set() or not heartbeat_run_claim(
+                                j["id"], expected_owner=owner
+                            ):
+                                release_run_claim(
+                                    j["id"], expected_owner=owner
+                                )
+                                finish_execution(
+                                    j["execution_id"],
+                                    success=False,
+                                    error=(
+                                        "Run claim ownership lost while queued; "
+                                        "execution was not started."
+                                    ),
+                                )
+                                return False
+                        return _process_job(j)
+
+                    return ctx.run(_run_if_owned)
                 finally:
+                    _stop_run_claim_heartbeat(heartbeat)
                     with _running_lock:
-                        _running_job_ids.discard(j["id"])
+                        _running_job_ids.discard(key)
+                        _running_run_claim_owners.pop(key, None)
 
             try:
-                return pool.submit(_run_and_release)
+                future = pool.submit(_run_and_release)
+                if claim_owner:
+                    pending_run_claims.pop(claim_owner, None)
+                return future
             except Exception as submit_err:
+                _stop_run_claim_heartbeat(queue_heartbeat)
                 with _running_lock:
-                    _running_job_ids.discard(job_id)
+                    _running_job_ids.discard(running_key)
+                    _running_run_claim_owners.pop(running_key, None)
                 finish_execution(
                     execution["id"],
                     success=False,
                     error=f"Executor dispatch failed: {submit_err}",
                 )
+                _release_unsubmitted_claim()
                 # Interpreter began finalizing between the guard above and the
                 # submit — release the in-flight claim we just took and skip.
                 if isinstance(submit_err, RuntimeError) and _interpreter_shutting_down(submit_err):
@@ -4347,6 +4953,19 @@ def tick(
 
         return sum(_results)
     finally:
+        for pending_owner, pending_job_id in list(pending_run_claims.items()):
+            try:
+                release_run_claim(
+                    pending_job_id,
+                    expected_owner=pending_owner,
+                )
+            except Exception:
+                logger.warning(
+                    "Job '%s': could not release claim after tick aborted "
+                    "before executor submission",
+                    pending_job_id,
+                    exc_info=True,
+                )
         if fcntl:
             try:
                 fcntl.flock(lock_fd, fcntl.LOCK_UN)

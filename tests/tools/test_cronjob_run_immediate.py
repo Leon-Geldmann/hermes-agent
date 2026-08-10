@@ -19,9 +19,14 @@ _JOB = {"id": "job-run-1", "name": "manual run", "prompt": "hi",
 class TestCronjobRunExecutesImmediately:
     def test_run_action_claims_and_fires_via_run_one_job(self):
         """action='run' must claim the job then fire it through run_one_job."""
-        ran = {"job": "after-run", "last_status": "ok", "last_error": None}
+        ran = {
+            "job": "after-run",
+            "last_status": "ok",
+            "last_error": None,
+            "run_claim": {"at": "2026-01-01T00:00:00+00:00", "by": "attempt"},
+        }
         with patch("tools.cronjob_tools.resolve_job_ref", return_value=dict(_JOB)), \
-             patch("tools.cronjob_tools.claim_job_for_fire", return_value=True) as m_claim, \
+             patch("tools.cronjob_tools.claim_job_for_fire_attempt", return_value="attempt") as m_claim, \
              patch("cron.scheduler.run_one_job", return_value=True) as m_run, \
              patch("tools.cronjob_tools.get_job", return_value=ran):
             out = json.loads(cronjob(action="run", job_id="job-run-1"))
@@ -35,7 +40,7 @@ class TestCronjobRunExecutesImmediately:
 
     def test_execute_job_now_bails_without_claim(self):
         """_execute_job_now never calls run_one_job when the claim is lost."""
-        with patch("tools.cronjob_tools.claim_job_for_fire", return_value=False), \
+        with patch("tools.cronjob_tools.claim_job_for_fire_attempt", return_value=None), \
              patch("cron.scheduler.run_one_job") as m_run:
             res = _execute_job_now(dict(_JOB))
         assert res["claimed"] is False
@@ -44,12 +49,61 @@ class TestCronjobRunExecutesImmediately:
 
     def test_execute_job_now_marks_failure_on_exception(self):
         """An exception during fire is captured, marked failed, not propagated."""
-        with patch("tools.cronjob_tools.claim_job_for_fire", return_value=True), \
+        with patch("tools.cronjob_tools.claim_job_for_fire_attempt", return_value="attempt"), \
              patch("cron.scheduler.run_one_job", side_effect=RuntimeError("boom")), \
              patch("tools.cronjob_tools.mark_job_run") as m_mark, \
-             patch("tools.cronjob_tools.get_job", return_value=dict(_JOB)):
+             patch(
+                 "tools.cronjob_tools.get_job",
+                 return_value={
+                     **_JOB,
+                     "run_claim": {
+                         "at": "2026-01-01T00:00:00+00:00",
+                         "by": "attempt",
+                     },
+                 },
+             ):
             res = _execute_job_now(dict(_JOB))
         assert res["claimed"] is True
         assert res["success"] is False
         assert "boom" in res["error"]
         m_mark.assert_called_once()
+
+    def test_execute_job_now_never_adopts_replacement_attempt(self):
+        """CAS winner A cannot refetch successor B and execute as B."""
+        replacement = {
+            **_JOB,
+            "run_claim": {
+                "at": "2026-01-01T00:00:01+00:00",
+                "by": "successor",
+            },
+        }
+        with patch(
+            "tools.cronjob_tools.claim_job_for_fire_attempt",
+            return_value="original",
+        ), patch(
+            "tools.cronjob_tools.get_job", return_value=replacement
+        ), patch("cron.scheduler.run_one_job") as m_run:
+            res = _execute_job_now(dict(_JOB))
+
+        assert res["claimed"] is True
+        assert res["success"] is False
+        m_run.assert_not_called()
+
+    def test_execute_job_now_claim_exception_never_touches_snapshot_owner(self):
+        """A caller snapshot cannot grant cleanup authority before CAS succeeds."""
+        snapshot = {
+            **_JOB,
+            "run_claim": {
+                "at": "2026-01-01T00:00:00+00:00",
+                "by": "someone-elses-attempt",
+            },
+        }
+        with patch(
+            "tools.cronjob_tools.claim_job_for_fire_attempt",
+            side_effect=OSError("claim store unavailable"),
+        ), patch("tools.cronjob_tools.mark_job_run") as m_mark:
+            res = _execute_job_now(snapshot)
+
+        assert res["claimed"] is False
+        assert res["success"] is False
+        m_mark.assert_not_called()

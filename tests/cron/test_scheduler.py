@@ -1,10 +1,12 @@
 """Tests for cron/scheduler.py — origin resolution, delivery routing, and error logging."""
 
 import contextlib
+import concurrent.futures
 import itertools
 import json
 import logging
 import os
+import threading
 from unittest.mock import AsyncMock, patch, MagicMock
 
 import pytest
@@ -442,6 +444,78 @@ class TestDeliverResultErrorReturns:
 
 
 class TestRunJobSessionPersistence:
+    def test_run_job_interrupts_agent_after_definite_claim_loss(
+        self, tmp_path, monkeypatch
+    ):
+        """A successor CAS stops a live stale agent before it can deliver."""
+        import cron.scheduler as scheduler
+
+        claim_lost = threading.Event()
+        agent_started = threading.Event()
+        agent_interrupted = threading.Event()
+        interrupt_reasons = []
+        fake_db = MagicMock()
+        agent = MagicMock()
+
+        def run_conversation(_prompt):
+            agent_started.set()
+            agent_interrupted.wait(timeout=2)
+            return {"final_response": "stale output"}
+
+        def interrupt(reason):
+            interrupt_reasons.append(reason)
+            agent_interrupted.set()
+
+        agent.run_conversation.side_effect = run_conversation
+        agent.interrupt.side_effect = interrupt
+        agent.get_activity_summary.return_value = {
+            "seconds_since_activity": 0.0,
+            "last_activity_desc": "test",
+            "current_tool": None,
+            "api_call_count": 1,
+            "max_iterations": 60,
+        }
+
+        real_wait = concurrent.futures.wait
+        monkeypatch.setattr(
+            scheduler.concurrent.futures,
+            "wait",
+            lambda futures, timeout=None: real_wait(futures, timeout=0.01),
+        )
+
+        def lose_claim_after_agent_starts():
+            assert agent_started.wait(timeout=2)
+            claim_lost.set()
+
+        loss_thread = threading.Thread(target=lose_claim_after_agent_starts)
+        loss_thread.start()
+        with (
+            patch("cron.scheduler._hermes_home", tmp_path),
+            patch("cron.scheduler._resolve_origin", return_value=None),
+            patch("hermes_cli.env_loader.load_hermes_dotenv"),
+            patch("hermes_cli.env_loader.reset_secret_source_cache"),
+            patch("hermes_state.SessionDB", return_value=fake_db),
+            patch(
+                "hermes_cli.runtime_provider.resolve_runtime_provider",
+                return_value={
+                    "api_key": "test-key",
+                    "base_url": "https://example.invalid/v1",
+                    "provider": "openrouter",
+                    "api_mode": "chat_completions",
+                },
+            ),
+            patch("run_agent.AIAgent", return_value=agent),
+        ):
+            success, _output, _response, error = run_job(
+                {"id": "lost-live-claim", "name": "test", "prompt": "hello"},
+                claim_ownership_lost=claim_lost,
+            )
+        loss_thread.join(timeout=2)
+
+        assert success is False
+        assert "ownership was lost" in (error or "").lower()
+        assert interrupt_reasons == ["Cron run claim ownership was lost"]
+
     def test_run_job_passes_session_db_and_cron_platform(self, tmp_path):
         job = {
             "id": "test-job",
@@ -1217,7 +1291,7 @@ class TestParallelTick:
         barrier = threading.Barrier(2, timeout=5)
         call_order = []
 
-        def mock_run_job(job, *, defer_agent_teardown=None):
+        def mock_run_job(job, *, defer_agent_teardown=None, **_kwargs):
             """Each job hits a barrier — both must be active simultaneously."""
             call_order.append(("start", job["id"]))
             barrier.wait()  # blocks until both threads reach here
@@ -1251,7 +1325,7 @@ class TestParallelTick:
         from gateway.session_context import get_session_env
         seen = {}
 
-        def mock_run_job(job, *, defer_agent_teardown=None):
+        def mock_run_job(job, *, defer_agent_teardown=None, **_kwargs):
             origin = job.get("origin", {})
             # run_job sets ContextVars — verify each job sees its own
             from gateway.session_context import set_session_vars, clear_session_vars
@@ -1899,5 +1973,3 @@ class TestSetCronSessionTitle:
         out = _set_cron_session_title(db, "sess-1", "Nightly Synthesis")
         assert out == "Nightly Synthesis #2"
         db.get_next_title_in_lineage.assert_called_once_with("Nightly Synthesis")
-
-

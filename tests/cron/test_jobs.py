@@ -602,6 +602,92 @@ class TestGetDueJobs:
             assert get_due_jobs() == [], f"double-dispatched at +{gap}s"
 
 
+    def test_recurring_job_not_redispatched_while_running(
+        self, tmp_cron_dir, monkeypatch
+    ):
+        """A durable run claim extends the running guard across processes."""
+        from cron.jobs import _hermes_now
+
+        t0 = _hermes_now()
+        due_at = (t0 - timedelta(seconds=5)).isoformat()
+        save_jobs([{
+            "id": "long-recurring", "name": "R", "prompt": "long report",
+            "schedule": {"kind": "interval", "minutes": 1},
+            "next_run_at": due_at, "enabled": True, "state": "scheduled",
+        }])
+
+        first = get_due_jobs(claim_recurring=True)
+        assert [job["id"] for job in first] == ["long-recurring"]
+        assert get_job("long-recurring").get("run_claim") is not None
+
+        for gap in (61, 130):
+            monkeypatch.setattr(
+                "cron.jobs._hermes_now",
+                lambda t0=t0, gap=gap: t0 + timedelta(seconds=gap),
+            )
+            assert get_due_jobs() == [], f"recurring job redispatched at +{gap}s"
+
+
+    def test_recurring_run_claim_expires_after_worker_stops(
+        self, tmp_cron_dir, monkeypatch
+    ):
+        """A failed final ledger/store write cannot wedge recurrence forever."""
+        monkeypatch.delenv("HERMES_CRON_TIMEOUT", raising=False)
+        from cron.jobs import _hermes_now, _oneshot_run_claim_ttl_seconds
+
+        now = _hermes_now()
+        monkeypatch.setattr("cron.jobs._hermes_now", lambda: now)
+        ttl = _oneshot_run_claim_ttl_seconds()
+        due_at = (now - timedelta(seconds=5)).isoformat()
+        stale_claim_at = (now - timedelta(seconds=ttl + 1)).isoformat()
+        save_jobs([{
+            "id": "stale-recurring", "name": "R", "prompt": "retry safely",
+            "schedule": {"kind": "interval", "minutes": 1},
+            "next_run_at": due_at, "enabled": True, "state": "scheduled",
+            "run_claim": {"at": stale_claim_at, "by": "dead-worker"},
+        }])
+
+        due = get_due_jobs(claim_recurring=True)
+        assert [job["id"] for job in due] == ["stale-recurring"]
+        replacement = get_job("stale-recurring")["run_claim"]
+        assert replacement["at"] == now.isoformat()
+        assert replacement["by"] != "dead-worker"
+
+
+    def test_recurring_run_claim_heartbeat_extends_ownership_past_ttl(
+        self, tmp_cron_dir, monkeypatch
+    ):
+        monkeypatch.delenv("HERMES_CRON_TIMEOUT", raising=False)
+        from cron.jobs import _hermes_now, _oneshot_run_claim_ttl_seconds
+
+        ttl = _oneshot_run_claim_ttl_seconds()
+        t0 = _hermes_now()
+        due_at = (t0 - timedelta(seconds=5)).isoformat()
+        save_jobs([{
+            "id": "heartbeat-recurring", "name": "R", "prompt": "x",
+            "schedule": {"kind": "interval", "minutes": 1},
+            "next_run_at": due_at, "enabled": True, "state": "scheduled",
+        }])
+        assert [job["id"] for job in get_due_jobs(claim_recurring=True)] == [
+            "heartbeat-recurring"
+        ]
+        owner = get_job("heartbeat-recurring")["run_claim"]["by"]
+
+        monkeypatch.setattr(
+            "cron.jobs._hermes_now",
+            lambda: t0 + timedelta(seconds=ttl - 60),
+        )
+        assert heartbeat_run_claim(
+            "heartbeat-recurring", expected_owner=owner
+        ) is True
+
+        monkeypatch.setattr(
+            "cron.jobs._hermes_now",
+            lambda: t0 + timedelta(seconds=ttl + 10),
+        )
+        assert get_due_jobs() == []
+
+
     def test_run_claim_heartbeat_keeps_long_run_claimed_past_ttl(
         self, tmp_cron_dir, monkeypatch
     ):
@@ -660,6 +746,40 @@ class TestGetDueJobs:
             "at": original_at,
             "by": "new-owner",
         }
+
+
+    def test_mark_job_run_rejects_stale_attempt_owner(self, tmp_cron_dir):
+        """A resumed old attempt cannot clear or overwrite its successor."""
+        next_run = (datetime.now(timezone.utc) + timedelta(hours=1)).isoformat()
+        replacement_claim = {
+            "at": datetime.now(timezone.utc).isoformat(),
+            "by": "replacement-owner",
+        }
+        save_jobs([{
+            "id": "reclaimed-completion", "name": "R", "prompt": "x",
+            "schedule": {"kind": "interval", "minutes": 60},
+            "next_run_at": next_run, "enabled": True, "state": "scheduled",
+            "last_status": None,
+            "run_claim": replacement_claim,
+        }])
+
+        assert mark_job_run(
+            "reclaimed-completion",
+            success=False,
+            error="late old failure",
+            expected_run_claim_owner="old-owner",
+        ) is False
+        persisted = get_job("reclaimed-completion")
+        assert persisted["run_claim"] == replacement_claim
+        assert persisted["last_status"] is None
+        assert persisted["next_run_at"] == next_run
+
+        assert mark_job_run(
+            "reclaimed-completion",
+            success=True,
+            expected_run_claim_owner="replacement-owner",
+        ) is True
+        assert get_job("reclaimed-completion")["run_claim"] is None
 
 
 class TestEnabledToolsets:
@@ -1067,5 +1187,3 @@ class TestJobsJsonUtf8Bom:
 
         loaded = load_jobs()
         assert [j["id"] for j in loaded] == ["plainjob01"]
-
-

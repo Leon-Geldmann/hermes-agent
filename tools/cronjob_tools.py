@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 from cron.jobs import (
     AmbiguousJobReference,
-    claim_job_for_fire,
+    claim_job_for_fire_attempt,
     create_job,
     get_job,
     list_jobs,
@@ -588,12 +588,14 @@ def _execute_job_now(job: Dict[str, Any]) -> Dict[str, Any]:
     Returns {"claimed": bool, "success": bool, "error": str|None}.
     """
     job_id = job["id"]
+    attempt_owner: Optional[str] = None
     try:
         from cron.scheduler import run_one_job
 
         # At-most-once claim: bail without running if a tick/other fire owns it.
-        if not claim_job_for_fire(job_id):
-            # claim_job_for_fire returns False for paused/disabled/missing
+        attempt_owner = claim_job_for_fire_attempt(job_id)
+        if attempt_owner is None:
+            # The claim CAS returns None for paused/disabled/missing
             # jobs too — don't mislabel those as "already being fired"
             # (#60703): that message sends the user chasing a phantom
             # in-flight run when the job simply isn't runnable.
@@ -606,9 +608,25 @@ def _execute_job_now(job: Dict[str, Any]) -> Dict[str, Any]:
                 reason = "Job is already being fired by the scheduler; not run again."
             return {"claimed": False, "success": False, "error": reason}
 
+        # Refetch after the CAS: claim_job_for_fire stamped this concrete
+        # attempt's immutable run token. Passing the caller's pre-claim snapshot
+        # could impersonate a scheduled owner or clear a newer claim.
+        refreshed_claimed_job = get_job(job_id)
+        if not isinstance(refreshed_claimed_job, dict):
+            raise RuntimeError(
+                "Job attempt disappeared after it was claimed; not executing"
+            )
+        claim = refreshed_claimed_job.get("run_claim")
+        if (
+            not isinstance(claim, dict)
+            or claim.get("by") != attempt_owner
+        ):
+            raise RuntimeError(
+                "Job attempt claim could not be reloaded safely; not executing"
+            )
         # run_one_job records last_run_at/last_status via mark_job_run (which
         # also clears the fire claim) and returns True iff it processed the job.
-        processed = run_one_job(job)
+        processed = run_one_job(refreshed_claimed_job)
         refreshed = get_job(job_id) or {}
         ok = refreshed.get("last_status") == "ok"
         return {
@@ -620,10 +638,23 @@ def _execute_job_now(job: Dict[str, Any]) -> Dict[str, Any]:
     except Exception as e:
         logger.error("Failed to execute cron job %s immediately: %s", job_id, e)
         try:
-            mark_job_run(job_id, False, str(e))
+            # Cleanup authority comes only from this call's successful CAS.
+            # Never trust a caller-supplied snapshot, which may contain a live
+            # scheduler attempt belonging to another process.
+            if attempt_owner:
+                mark_job_run(
+                    job_id,
+                    False,
+                    str(e),
+                    expected_run_claim_owner=attempt_owner,
+                )
         except Exception:
             pass
-        return {"claimed": True, "success": False, "error": str(e)}
+        return {
+            "claimed": attempt_owner is not None,
+            "success": False,
+            "error": str(e),
+        }
 
 
 def cronjob(

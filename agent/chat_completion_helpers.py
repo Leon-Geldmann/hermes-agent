@@ -378,9 +378,24 @@ def _derive_stream_stale_timeout(agent, api_kwargs: dict) -> float:
     _reasoning_floor = get_reasoning_stale_timeout_floor(_model_id)
     if _reasoning_floor is None and api_kwargs.get("modelId"):
         _reasoning_floor = _bedrock_reasoning_stale_floor(api_kwargs["modelId"])
-    if _reasoning_floor is not None:
-        _timeout = max(_timeout, _reasoning_floor)
+    _timeout = _apply_reasoning_stale_timeout_floor(
+        _timeout,
+        configured_timeout=_cfg_stale,
+        reasoning_floor=_reasoning_floor,
+    )
     return _timeout
+
+
+def _apply_reasoning_stale_timeout_floor(
+    timeout: float,
+    *,
+    configured_timeout: float | None,
+    reasoning_floor: float | None,
+) -> float:
+    """Apply a model default without overriding an operator's explicit limit."""
+    if configured_timeout is not None or reasoning_floor is None:
+        return timeout
+    return max(timeout, reasoning_floor)
 
 
 def _bedrock_reasoning_stale_floor(model_id: object) -> "float | None":
@@ -4063,9 +4078,13 @@ def interruptible_streaming_api_call(agent, api_kwargs: dict, *, on_first_delta=
         # Raises the floor only — never overrides explicit user config
         # (handled by get_provider_stale_timeout above).
         from agent.reasoning_timeouts import get_reasoning_stale_timeout_floor
-        _reasoning_floor = get_reasoning_stale_timeout_floor(api_kwargs.get("model"))
-        if _reasoning_floor is not None:
-            _stream_stale_timeout = max(_stream_stale_timeout, _reasoning_floor)
+        _stream_stale_timeout = _apply_reasoning_stale_timeout_floor(
+            _stream_stale_timeout,
+            configured_timeout=_cfg_stale,
+            reasoning_floor=get_reasoning_stale_timeout_floor(
+                api_kwargs.get("model")
+            ),
+        )
 
     t = threading.Thread(target=_context_thread_target(_call), daemon=True)
     t.start()

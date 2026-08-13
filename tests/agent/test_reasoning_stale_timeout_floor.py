@@ -204,5 +204,46 @@ def test_stream_stale_timeout_floor_for_nemotron_3_ultra():
     assert timeout == 600.0
 
 
+def test_explicit_stream_stale_timeout_overrides_reasoning_floor(monkeypatch):
+    """A user timeout must stay below a reasoning model's default floor.
+
+    Operators use this escape hatch when a provider can wedge longer than the
+    surrounding job watchdog.  Raising the explicit 200-second value back to
+    DeepSeek V4's 600-second default defeats that recovery contract.
+    """
+    from types import SimpleNamespace
+
+    from agent import chat_completion_helpers
+
+    monkeypatch.setattr(
+        chat_completion_helpers,
+        "get_provider_stale_timeout",
+        lambda provider, model: 200.0,
+    )
+    agent = SimpleNamespace(
+        provider="deepseek",
+        model="deepseek-v4-flash",
+    )
+
+    timeout = chat_completion_helpers._derive_stream_stale_timeout(
+        agent,
+        {
+            "model": "deepseek-v4-flash",
+            "messages": [{"role": "user", "content": "hello"}],
+        },
+    )
+
+    assert timeout == 200.0
+
+
+def test_main_stream_resolver_preserves_explicit_timeout():
+    """The main streaming path shares the same explicit-timeout precedence."""
+    from agent.chat_completion_helpers import _apply_reasoning_stale_timeout_floor
+
+    assert _apply_reasoning_stale_timeout_floor(
+        200.0,
+        configured_timeout=200.0,
+        reasoning_floor=600.0,
+    ) == 200.0
 
 
